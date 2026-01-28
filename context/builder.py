@@ -270,7 +270,7 @@ class ContextBuilder:
         # [Role & Policies] - 系统指令
         p0_packets = [p for p in selected_packets if p.metadata.get("type") == "instructions"]
         if p0_packets:
-            role_section = "[Role & Policies]\n"
+            role_section = "\n[Role & Policies]\n"
             role_section += "\n".join([p.content for p in p0_packets])
             sections.append(role_section)
         

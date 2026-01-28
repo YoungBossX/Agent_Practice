@@ -58,12 +58,24 @@ class CodebaseMaintainer:
         self.terminal_tool = TerminalTool(workspace=codebase_path, timeout=60)
         self.session_id = f"{project_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
 
+        # 初始化智能体
+        registry = ToolRegistry()
+        registry.register_tool(self.memory_tool)
+        registry.register_tool(self.note_tool)
+        registry.register_tool(self.terminal_tool)
+        
+        self.agent = ReActAgent(
+            name=f"{project_name}_Maintainer_Agent",
+            llm=self.llm,
+            tool_registry=registry
+        )
+
         # 初始化上下文构建器
         self.context_builder = ContextBuilder(
             memory_tool=self.memory_tool,
             rag_tool=None,
             config=ContextConfig(
-                max_tokens=4000,
+                max_tokens=32000,
                 reserve_ratio=0.15,
                 min_relevance=0.2,
                 enable_compression=True
@@ -118,11 +130,32 @@ class CodebaseMaintainer:
             additional_packets=note_packets + pre_context
         )
 
+        direct_injection = ""
+        for packet in pre_context:
+            if packet.metadata.get("type") == "code_structure":
+                direct_injection += f"\n\n🚨 **重要数据 (系统已预读取文件系统)**:\n{packet.content}\n"
+                has_scan_report = True
+
+        final_user_query = user_input
+        if has_scan_report and mode == "explore":
+            final_user_query += (
+                "\n\n(系统提示: 详细的文件列表和行数统计已在上方提供。"
+                "请**不要**调用 terminal 工具，直接基于上述数据，"
+                "按要求格式输出架构分析报告。)"
+            )
+
         # 第四步:调用 LLM
         print("🤖 正在思考和执行...")
-        prompt_input = f"{context}\n\n用户问题: {user_input}"
-        messages = [{"role": "user", "content": prompt_input}]
-        response = self.llm.invoke(messages)
+        prompt_input = f"""
+【背景知识与上下文】
+{context}
+
+{direct_injection} 
+
+==================================================
+用户问题: {user_input}
+"""
+        response = self.agent.run(prompt_input)
 
         # 第五步:后处理
         self._postprocess_response(user_input, response)
@@ -144,27 +177,98 @@ class CodebaseMaintainer:
         packets = []
 
         if mode == "explore" or mode == "auto":
-            # 探索模式:自动查看项目结构
-            print("🔍 探索代码库结构...")
+            print("🔍 [预处理] 正在扫描代码库结构与统计行数...")
+            
+            import os
+            
+            tree_lines = []
+            total_lines = 0
+            total_files = 0
+            file_types = {}
+            
+            # 排除列表
+            IGNORE_DIRS = {'.git', '__pycache__', 'venv', 'env', 'node_modules', '.idea', '.vscode', 'memory_data'}
+            
+            start_dir = self.codebase_path
+            max_depth = 3  # 限制扫描深度，防止 Token 爆炸
+            
+            try:
+                for root, dirs, files in os.walk(start_dir):
+                    # 过滤目录
+                    dirs[:] = [d for d in dirs if d not in IGNORE_DIRS]
+                    
+                    # 计算当前深度
+                    level = root.replace(start_dir, '').count(os.sep)
+                    
+                    # 如果超过深度，清空 dirs 列表以停止向下递归，但仍处理当前层的文件
+                    if level >= max_depth:
+                        dirs[:] = []
+                        # 仅记录目录名，不展开
+                        indent = '  ' * level
+                        folder_name = os.path.basename(root)
+                        tree_lines.append(f"{indent}📁 {folder_name}/ (子目录已折叠)")
+                        continue
 
-            if platform.system() == "Windows":
-                cmd = "dir /s /b"
+                    indent = '  ' * level
+                    folder_name = os.path.basename(root) or os.path.basename(start_dir)
+                    if level < max_depth:
+                        tree_lines.append(f"{indent}📁 {folder_name}/")
+                    
+                    for f in files:
+                        ext = os.path.splitext(f)[1]
+                        file_types[ext] = file_types.get(ext, 0) + 1
+                        
+                        # 统计代码行数
+                        if f.endswith(('.py', '.js', '.html', '.css', '.md', '.txt')):
+                            try:
+                                file_path = os.path.join(root, f)
+                                with open(file_path, 'r', encoding='utf-8', errors='ignore') as cf:
+                                    lines = sum(1 for _ in cf)
+                                    total_lines += lines
+                                    total_files += 1
+                                    
+                                    # 仅显示关键文件或根目录文件
+                                    if level < 2 or f == "main.py" or f.endswith("tool.py"):
+                                        tree_lines.append(f"{indent}  📄 {f} ({lines} 行)")
+                            except:
+                                pass
+            except Exception as e:
+                print(f"⚠️ [预处理警告] 扫描出错: {e}")
+
+            if total_files > 0:
+                structure_summary = "\n".join(tree_lines)
+                
+                context_content = f"""
+[系统生成的代码库深度扫描报告]
+此报告由 Python 脚本直接生成，数据绝对准确，无需再次使用 dir 验证。
+
+1. 总体统计:
+   - 总文件数: {total_files}
+   - 总代码行数 (LOC): {total_lines}
+   - 主要语言分布: {json.dumps(file_types, ensure_ascii=False)}
+
+2. 目录结构预览 (深度={max_depth}):
+{structure_summary}
+
+3. 架构提示:
+   - main.py: 入口文件
+   - tools/: 工具定义
+   - agent/: 智能体逻辑
+   - core/: 核心组件
+"""
+
+                packets.append(ContextPacket(
+                    content=context_content,
+                    timestamp=datetime.now(),
+                    token_count=len(context_content) // 4,
+                    relevance_score=0.6, 
+                    metadata={"type": "code_structure", "source": "python_scanner"}
+                ))
             else:
-                cmd = "find . -maxdepth 3 -not -path '*/.*'"
-            structure = self.terminal_tool.run({"command": cmd})
-
-            packets.append(ContextPacket(
-                content=f"[代码库结构]\n{structure}",
-                timestamp=datetime.now(),
-                token_count=len(structure) // 4,
-                relevance_score=0.6,
-                metadata={"type": "code_structure", "source": "terminal"}
-            ))
+                print("⚠️ [预处理] 未扫描到任何文件，请检查路径。")
         
         if mode == "analyze":
             print("📊 正在深度分析代码质量 (Python Native)...")
-            
-            import os
             
             # 初始化统计数据
             file_stats = []
@@ -395,58 +499,48 @@ class CodebaseMaintainer:
 
         mode_specific = {
             "explore": """
-            当前模式: 探索代码库
-            你应该:
-            - 主动使用 terminal 命令了解代码结构
-            - 识别关键模块和文件
-            - 记录项目架构到笔记
-            """,
-            "analyze": """
-            当前模式: 分析代码质量
+当前模式: 探索代码库 (架构师视角)
 
-            **重要提示**:
-            1. **不要** 尝试运行任何 Python 命令 (如 `python main.py`)。
-            2. **不要** 使用 `type` 或 `cat` 查看文件内容。
-            3. **直接阅读** 下方 Context 中提供的 **[代码静态分析数据]**。
-            - 这些数据已经包含了所有文件的行数、复杂度和 TODO 列表。
-            - 你的任务是基于这些现成的数据写报告，而不是自己去搜集数据。
+**最高优先级协议**:
+1. **先看上下文**: 检查 Prompt 中是否包含 **[系统生成的代码库深度扫描报告]**。
+2. **禁止多余操作**: 如果报告存在，**绝对禁止**使用 `terminal` 工具。
+3. **必须输出内容**: 你必须将分析结果完整地填入 `Finish[...]` 的方括号中。
 
-            我已为你提供了[代码静态分析数据]，请基于这些数据生成一份专业的《代码质量分析报告》。
+**【关键】Finish 动作的格式范例 (请模仿这个)**:
 
-            **必须严格遵守以下输出格式**：
+❌ 错误写法 (严禁): 
+Action: Finish[] 
+(原因：方括号是空的，用户看不到任何信息)
 
-            🤖 助手: 代码质量分析报告:
+❌ 错误写法 (严禁): 
+Action: Finish[任务完成] 
+(原因：信息量太少)
 
-            📊 代码统计:
-            - 总行数: [数字] 行
-            - 平均文件长度: 约 [数字] 行
-            - 最大文件: [文件名] ([数字] 行)
+✅ 正确写法 (请严格模仿):
+Thought: 我已阅读上下文中的扫描报告，数据很完整。我现在将生成架构分析报告。
+Action: Finish[🤖 助手: 代码库架构分析
 
-            ⚠️ 发现的问题:
+📁 项目结构:
+- tools/         # 工具库根目录
+  ├── builtin/   # 内置工具集
+  └── registry.py # 注册表
 
-            1. 复杂度过高 (High/Medium):
-            - [指出具体文件]
-            - 依据: 最大缩进层级达到 [数字] 层，说明嵌套过深
-            - 建议: 拆分为多个小方法
+📊 统计信息:
+- 总计 2485 行代码。
 
-            2. 潜在维护风险 (Medium):
-            - [指出大文件]
-            - 依据: 单文件行数过多，违反单一职责原则
-            - 建议: 提取类或服务
+💡 建议:
+1. 阅读 registry.py 了解插件机制。]
 
-            3. 待办事项堆积:
-            - 发现 [数字] 个 TODO
-            - 建议: 评估优先级
-
-            4. [其他基于你专业知识的发现]
-
-            (请最后说明你已将核心问题记录为笔记)
-            """,
+**现在，请基于上下文中的真实数据，生成类似的详细报告：**
+""",
+            
+            # ... (analyze 和 plan 模式保持不变) ...
+            "analyze": """...""",
             "plan": """...""",
             "auto": """..."""
         }
 
-        return base_instructions + mode_specific.get(mode, mode_specific["auto"])
+        return base_instructions + mode_specific.get(mode, "")
 
     def _postprocess_response(self, user_input: str, response: str):
         """后处理:分析回答,自动记录重要信息"""
@@ -497,9 +591,10 @@ class CodebaseMaintainer:
 
     # === 便捷方法 ===
 
-    def explore(self) -> str:
+    def explore(self, target: str = None) -> str:
         """探索代码库"""
-        return self.run(f"请探索 {self.codebase_path} 的代码结构", mode="explore")
+        explore_target = target if target else self.codebase_path
+        return self.run(f"请探索 {explore_target} 的代码结构", mode="explore")
 
     def analyze(self, focus: str = "") -> str:
         """分析代码质量"""

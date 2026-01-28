@@ -164,9 +164,11 @@ class ReActAgent(Agent):
             if not action:
                 if "Finish" not in response_text and current_step > 1:
                     print("⚠️ 警告：未检测到标准 Action，尝试将最后一行视为回答")
+                    pass 
                 else:
                     print("⚠️ 警告：未能解析出有效的Action，流程终止。")
                     break
+                continue
             
             # 检查是否完成
             if action.startswith("Finish"):
@@ -219,15 +221,22 @@ class ReActAgent(Agent):
     
     def _parse_output(self, text: str) -> Tuple[Optional[str], Optional[str]]:
         """解析LLM输出，提取思考和行动"""
-         # 匹配 Thought: 后面直到 Action: 之前，或者直到文本结束
+        # 提取 Thought
         thought_match = re.search(r"Thought:\s*(.*?)(?=Action:|Finish\[|$)", text, re.DOTALL)
         thought = thought_match.group(1).strip() if thought_match else None
         
+        # 提取 Action
+        action = None
         # 优先匹配标准的 Action: 
         action_match = re.search(r"Action:\s*(.*)", text, re.DOTALL)
 
         if action_match:
-            action = action_match.group(1).strip()
+            raw_action = action_match.group(1).strip()
+            if "]" in raw_action:
+                last_bracket_index = raw_action.rfind("]")
+                action = raw_action[:last_bracket_index+1]
+            else:
+                action = raw_action
         else:
             # 检查是不是直接输出了 Finish[...]
             finish_match = re.search(r"(Finish\[.*?\])", text, re.DOTALL)
@@ -235,17 +244,18 @@ class ReActAgent(Agent):
                 action = finish_match.group(1).strip()
                 if not thought and text.strip() != action:
                     thought = text.replace(action, "").strip()
-            else:
-                action = None
 
         return thought, action
     
     def _parse_action(self, action_text: str) -> Tuple[Optional[str], Optional[str]]:
         """解析行动文本，提取工具名称和输入"""
-        match = re.match(r"(\w+)\[(.*)\]", action_text)
+        match = re.match(r"^(\w+)\[(.*)\]$", action_text.strip(), re.DOTALL)
         if match:
-            return match.group(1), match.group(2)
-        return None, None
+            return match.group(1)
+        if "[" in action_text and action_text.endswith("]"):
+            start = action_text.index("[")
+            return action_text[start+1:-1]
+        return ""
     
     def _parse_action_input(self, action_text: str) -> str:
         """解析行动输入"""
